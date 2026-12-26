@@ -1,0 +1,116 @@
+# Simpan di repo sebagai: .github/workflows/render.yml
+# ZIP cukup diunggah apa adanya di halaman utama repo, workflow ini yang mengekstraknya.
+name: Render Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      resolusi:
+        description: "Resolusi (coba 540p dulu untuk tes)"
+        type: choice
+        default: "1080p"
+        options: ["540p", "1080p", "2K"]
+
+permissions:
+  contents: write
+  actions: write # untuk menghapus Artifacts
+
+jobs:
+  render:
+    name: bagian ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Ekstrak ZIP
+        run: unzip -q waktu-render.zip
+
+      - name: Pasang dependensi
+        working-directory: waktu-render
+        run: |
+          npm ci
+          npx remotion browser ensure
+
+      - name: Render potongan
+        working-directory: waktu-render
+        env:
+          PART: ${{ matrix.part }}
+          RESOLUSI: ${{ inputs.resolusi }}
+        run: |
+          case "$RESOLUSI" in
+            540p) SCALE=0.5 ;;
+            2K)   SCALE=1.3333333333333333 ;;
+            *)    SCALE=1 ;;
+          esac
+          TOTAL=5010
+          SIZE=251
+          FIRST=$((PART * SIZE))
+          LAST=$((FIRST + SIZE - 1))
+          if [ $LAST -ge $TOTAL ]; then LAST=$((TOTAL - 1)); fi
+          NAME=$(printf 'part-%02d.mp4' "$PART")
+          npx remotion render src/index.ts Film "out/$NAME" \
+            --frames=$FIRST-$LAST --scale=$SCALE --muted \
+            --gl=swangle --concurrency=2 --timeout=600000
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: part-${{ matrix.part }}
+          path: waktu-render/out/*.mp4
+          retention-days: 3
+
+  gabung:
+    name: gabungkan jadi MP4
+    needs: render
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Ekstrak ZIP
+        run: unzip -q waktu-render.zip
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+
+      - name: Gabungkan video dan suara
+        env:
+          RESOLUSI: ${{ inputs.resolusi }}
+        run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update && sudo apt-get install -y ffmpeg; }
+          test "$(ls parts/part-*.mp4 | wc -l)" -eq 20
+          for f in parts/part-*.mp4; do echo "file '$PWD/$f'"; done > list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -i waktu-render/public/mix.mp3 \
+            -map 0:v -map 1:a -c:v copy -c:a aac -b:a 256k -shortest -movflags +faststart \
+            "waktu-bersama-ayah-$RESOLUSI.mp4"
+
+      - name: Terbitkan MP4 di Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: video-${{ github.run_number }}
+          RESOLUSI: ${{ inputs.resolusi }}
+        run: |
+          FILE="waktu-bersama-ayah-$RESOLUSI.mp4"
+          gh release create "$TAG" "$FILE" --title "Video $RESOLUSI (run $GITHUB_RUN_NUMBER)" --notes "Hasil render otomatis." \
+            || gh release upload "$TAG" "$FILE" --clobber
+
+      # Hanya jalan kalau semua langkah di atas berhasil. MP4 di Releases tidak ikut terhapus.
+      - name: Hapus Artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].id' > ids.txt
+          while read -r id; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+          done < ids.txt
